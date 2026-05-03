@@ -716,46 +716,84 @@ class ContextPrecision(OpenAILLMScorer):
 
         self.model = _get_model(model)
 
-    def _postprocess(self, response):
-        precision = json.loads(response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+    @staticmethod
+    def _aggregate_verdicts(verdicts):
+        # Mean Average Precision: sum(precision@k * rel_k) / sum(rel_k)
+        relevant_total = sum(verdicts)
+        if relevant_total == 0:
+            return 0.0
+        running_relevant = 0
+        weighted_precision = 0.0
+        for k, rel in enumerate(verdicts, start=1):
+            if rel:
+                running_relevant += 1
+                weighted_precision += running_relevant / k
+        return weighted_precision / relevant_total
 
+    def _build_score(self, chunk_results):
+        verdicts = [c["verdict"] for c in chunk_results]
+        score = self._aggregate_verdicts(verdicts)
         return Score(
             name=self._name(),
-            score=precision["verdict"],
+            score=score,
             metadata={
-                "precision": precision,
+                "chunks": chunk_results,
+                "map_score": score,
             },
         )
+
+    def _empty_score(self):
+        return Score(
+            name=self._name(),
+            score=0.0,
+            metadata={"chunks": [], "map_score": 0.0},
+        )
+
+    @staticmethod
+    def _parse_verdict(response):
+        return json.loads(response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
 
     async def _run_eval_async(self, output, expected=None, input=None, context=None, **kwargs):
         check_required("ContextPrecision", input=input, expected=expected, context=context)
 
-        if isinstance(context, list):
-            context = "\n".join(context)
+        if isinstance(context, str):
+            context = [context]
+        if not context:
+            return self._empty_score()
 
-        return self._postprocess(
-            await arun_cached_request(
-                client=self.client,
-                **extract_context_precision_request(
-                    question=input, answer=expected, context=context, model=self.model, **self.extra_args
-                ),
-            )
+        responses = await asyncio.gather(
+            *[
+                arun_cached_request(
+                    client=self.client,
+                    **extract_context_precision_request(
+                        question=input, answer=expected, context=chunk, model=self.model, **self.extra_args
+                    ),
+                )
+                for chunk in context
+            ]
         )
+        return self._build_score([self._parse_verdict(r) for r in responses])
 
     def _run_eval_sync(self, output, expected=None, input=None, context=None, **kwargs):
         check_required("ContextPrecision", input=input, expected=expected, context=context)
 
-        if isinstance(context, list):
-            context = "\n".join(context)
+        if isinstance(context, str):
+            context = [context]
+        if not context:
+            return self._empty_score()
 
-        return self._postprocess(
-            run_cached_request(
-                client=self.client,
-                **extract_context_precision_request(
-                    question=input, answer=expected, context=context, model=self.model, **self.extra_args
-                ),
+        chunk_results = [
+            self._parse_verdict(
+                run_cached_request(
+                    client=self.client,
+                    **extract_context_precision_request(
+                        question=input, answer=expected, context=chunk, model=self.model, **self.extra_args
+                    ),
+                )
             )
-        )
+            for chunk in context
+        ]
+        return self._build_score(chunk_results)
 
 
 LONG_FORM_ANSWER_PROMPT = """Create one or more statements from each sentence in the given answer.
