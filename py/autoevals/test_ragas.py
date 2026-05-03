@@ -216,3 +216,85 @@ def test_answer_correctness_uses_custom_embedding_model():
     )
 
     assert captured_embedding_model == "text-embedding-3-large"
+
+
+@respx.mock
+def test_answer_relevancy_uses_embedding_model():
+    """AnswerRelevancy passes embedding_model to the embeddings API (not self.model)."""
+    captured_embedding_model = None
+
+    def capture_embedding_model(request):
+        nonlocal captured_embedding_model
+        body = json.loads(request.content.decode())
+        captured_embedding_model = body.get("model")
+        return Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "embedding": [0.1] * 1536, "index": 0}],
+                "model": body.get("model"),
+                "usage": {"prompt_tokens": 5, "total_tokens": 5},
+            },
+        )
+
+    question_response = {"question": "Can starred docs be accessed in one place?", "noncommittal": 0}
+
+    def mock_chat_completions(request):
+        return Response(
+            200,
+            json={
+                "id": "test-id",
+                "object": "chat.completion",
+                "created": 1234567890,
+                "model": "gpt-5-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "call_test",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "extract_question",
+                                        "arguments": json.dumps(question_response),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            },
+        )
+
+    def mock_responses_api(request):
+        return Response(
+            200,
+            json={
+                "id": "test-id",
+                "object": "response",
+                "created": 1234567890,
+                "model": "gpt-5-mini",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_test",
+                        "name": "extract_question",
+                        "arguments": json.dumps(question_response),
+                    }
+                ],
+            },
+        )
+
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=mock_chat_completions)
+    respx.post("https://api.openai.com/v1/responses").mock(side_effect=mock_responses_api)
+    respx.post("https://api.openai.com/v1/embeddings").mock(side_effect=capture_embedding_model)
+
+    init(OpenAI(api_key="test-api-key", base_url="https://api.openai.com/v1"))
+
+    metric = AnswerRelevancy(strictness=1, embedding_model="text-embedding-3-large")
+    metric.eval(**data)
+
+    assert captured_embedding_model == "text-embedding-3-large"
